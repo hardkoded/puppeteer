@@ -262,6 +262,29 @@ describe('Target', function () {
     expect(await onceDestroyed).toBe(target);
   });
 
+  it('should close a service worker that does not finish activating', async () => {
+    const {page, server, context} = await getTestState();
+    server.setRoute('/serviceworkers/empty/sw.js', (_req, res) => {
+      res.setHeader('content-type', 'text/javascript');
+      res.end(`onactivate = event => event.waitUntil(new Promise(() => {}));`);
+    });
+
+    await page.goto(server.PREFIX + '/serviceworkers/empty/sw.html');
+
+    const target = await context.waitForTarget(
+      target => {
+        return target.type() === 'service_worker';
+      },
+      {timeout: 3000},
+    );
+    const worker = (await target.worker())!;
+    const targetDestroyed = waitEvent(context, 'targetdestroyed');
+
+    await worker.close();
+
+    expect(await targetDestroyed).toBe(target);
+  });
+
   it('should close a service worker when network rules are set', async () => {
     const {browser, server, close} = await launch({
       blocklist: ['*://*:*/empty.html'],

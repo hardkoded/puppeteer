@@ -38,6 +38,35 @@ import {CdpPage} from './Page.js';
 import type {TargetManager} from './TargetManager.js';
 import {CdpWebWorker} from './WebWorker.js';
 
+const ACTIVATION_TIMEOUT = 1000;
+
+/**
+ * Runs in a service worker.
+ */
+function waitForServiceWorkerActivation(): Promise<void> {
+  // The DOM types of this package don't include the service worker globals.
+  const {serviceWorker, registration} = globalThis as unknown as {
+    serviceWorker: EventTarget & {state: string};
+    registration: {active: unknown};
+  };
+  return new Promise(resolve => {
+    const check = () => {
+      const {state} = serviceWorker;
+      // An installed worker with an active predecessor waits for the clients
+      // of the predecessor to close.
+      if (
+        state === 'activated' ||
+        state === 'redundant' ||
+        (state === 'installed' && registration.active)
+      ) {
+        resolve();
+      }
+    };
+    serviceWorker.addEventListener('statechange', check);
+    check();
+  });
+}
+
 /**
  * @internal
  */
@@ -415,7 +444,13 @@ export class CdpTarget extends Target {
     await this.#closePromise;
   }
 
+  /**
+   * Waits until the target can be closed.
+   */
+  protected async _waitUntilClosable(): Promise<void> {}
+
   async #close(): Promise<void> {
+    await this._waitUntilClosable();
     await (this.browser() as CdpBrowser)._closeTarget(this._targetId);
     if (this.#targetInfo.type === 'service_worker') {
       // Chrome reports a closed service worker as destroyed only after the
@@ -610,6 +645,29 @@ export class WorkerTarget extends CdpTarget {
       });
     }
     return await this.#workerPromise;
+  }
+
+  protected override async _waitUntilClosable(): Promise<void> {
+    if (this._getTargetInfo().type !== 'service_worker') {
+      return;
+    }
+    const worker = await this.#workerPromise?.catch(() => {
+      return undefined;
+    });
+    if (!worker) {
+      return;
+    }
+    // Chrome can lose the close of a service worker that Puppeteer is attached
+    // to while the worker is installing or activating. A worker can stay in
+    // those states, so the wait is bounded.
+    const timeout = Deferred.create<void>({
+      timeout: ACTIVATION_TIMEOUT,
+      message: 'The service worker did not activate in time',
+    });
+    await Deferred.race([
+      worker.evaluate(waitForServiceWorkerActivation),
+      timeout,
+    ]).catch(() => {});
   }
 
   protected override async _attachedSessions(): Promise<CDPSession[]> {
